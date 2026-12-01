@@ -439,7 +439,7 @@ Share stable contracts and tooling, not cross-service business entities.
 
 - Confirm service boundaries and data ownership; keep services independently runnable.
 - Create the monorepo and workspace tooling, with a Next.js app, API gateway, and separate NestJS catalog, inventory, order, and payment service skeletons. Add other services in later phases as needed.
-- Connect to the user-provided Neon PostgreSQL database using environment variables. Use separate service databases or schemas and credentials where practical, based on the available Neon setup.
+- Connect to the user-provided Neon PostgreSQL database through one `DATABASE_URL` for local development. Keep tables and migrations owned by each service, and use service-specific URL overrides when assigning separate databases or schemas and credentials.
 - Configure TypeScript, linting, formatting and environment validation.
 - Add Docker Compose for application services and any necessary local dependencies; do not run PostgreSQL in Docker. Defer MongoDB and Redis until needed.
 - Provide a secret-free environment example and keep database credentials out of source control.
@@ -449,23 +449,27 @@ Share stable contracts and tooling, not cross-service business entities.
 
 **Acceptance:** Apps build/start locally, each service has a health endpoint, the PostgreSQL-backed services can connect to the configured Neon database, and secrets are not committed.
 
-### Phase 2 — Core commerce
-**Deliverable:** Customer can browse, cart and create orders.
+### Phase 2 — Catalog and inventory
+**Deliverable:** Browsable seeded products and inventory reservations backed by PostgreSQL.
 
-- Identity, authentication and roles
 - Product/category APIs
-- Cart operations
-- Inventory model and safe stock updates
-- Order creation and order history
+- Stock lookup and internal reservation, commit, and release operations
 - Migrations, constraints, indexes
-- Unit and integration tests
+- Integration tests for concurrent stock updates and reservation retries
 
-**Acceptance:** Customer can register, browse, manage cart and place an order; duplicate requests do not create duplicate orders; concurrent requests cannot oversell stock.
+**Acceptance:** Catalog products can be browsed through the gateway. Repeated reservation requests are safe, and concurrent requests cannot oversell stock.
 
-### Phase 3 — Payments and distributed workflows
-**Deliverable:** Safe payment and refund lifecycle.
+### Phase 3 — Orders and mock payments
+**Deliverable:** An order can be placed and completed using a mock payment.
 
-- Sandbox payment provider or mock adapter
+- Order creation with a required idempotency key, order history, and saga coordination
+- Persisted mock payment attempts, with stock committed on success and released on failure or expiry
+- Recovery of interrupted checkout operations
+
+**Acceptance:** The demo customer can complete a mock purchase through the gateway. Retries preserve one order and one payment attempt, and failed or expired payments release stock.
+
+Later payment work includes the following.
+
 - Payment attempts and signed webhook verification
 - Idempotency and duplicate-event handling
 - SQS, retries and dead-letter queues
@@ -474,7 +478,7 @@ Share stable contracts and tooling, not cross-service business entities.
 - Full/partial refunds
 - Reconciliation job
 
-**Acceptance:** Duplicate requests/webhooks do not duplicate financial actions; failed payment releases stock; refund total cannot exceed captured amount.
+**Acceptance for later payment work:** Duplicate webhooks do not duplicate financial actions, and refund totals cannot exceed the captured amount.
 
 ### Phase 4 — Frontend
 **Deliverable:** End-to-end customer and admin experiences.

@@ -1,0 +1,10 @@
+node_modules
+.next
+.next-dev
+next-env.d.ts
+dist
+.env
+.env.*
+!.env.example
+coverage
+*.tsbuildinfo

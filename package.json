@@ -1,0 +1,13 @@
+{
+  "name": "ecommerce-platform",
+  "private": true,
+  "packageManager": "pnpm@10.17.1",
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm -r --parallel dev",
+    "migrate": "pnpm -r run migrate",
+    "seed": "pnpm -r --filter catalog-service --filter inventory-service run seed",
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck"
+  }
+}
