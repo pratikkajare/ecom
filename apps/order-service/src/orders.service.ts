@@ -4,48 +4,13 @@ import {
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-
-export interface RequestedItem {
-  productId: string;
-  quantity: number;
-}
-
-interface CatalogProduct {
-  name: string;
-  sku: string;
-  price: string;
-  currency: string;
-}
-
-interface OrderItem extends RequestedItem {
-  name: string;
-  sku: string;
-  unitPrice: string;
-}
-
-export type Outcome = 'SUCCESS' | 'FAILURE';
-type Decision = Outcome | 'EXPIRE';
-type Status =
-  | 'RESERVING' | 'OUT_OF_STOCK' | 'PENDING_PAYMENT' | 'PROCESSING_PAYMENT'
-  | 'CONFIRMED' | 'PAYMENT_FAILED' | 'EXPIRED';
-
-interface Order {
-  id: string;
-  requestHash: string;
-  items: OrderItem[];
-  amountMinor: string;
-  currency: string;
-  status: Status;
-  reservationId: string | null;
-  paymentId: string | null;
-  paymentDecision: Decision | null;
-  expiresAt: Date | null;
-  createdAt: Date;
-}
+import { requestHeaders } from '@ecom/runtime';
+import { parsePaymentOutcomeEvent } from './dto/payment-outcome-event.dto';
+import type { CatalogProduct, Order, OrderItem, Outcome, RequestedItem } from './interfaces/order.interface';
 
 const demoCustomer = 'demo';
 const columns = `
-  id, request_hash AS "requestHash", items, amount_minor::text AS "amountMinor", currency, status,
+  id, customer_id AS "customerId", request_hash AS "requestHash", items, amount_minor::text AS "amountMinor", currency, status,
   reservation_id AS "reservationId", payment_id AS "paymentId", payment_decision AS "paymentDecision",
   expires_at AS "expiresAt", created_at AS "createdAt"
 `;
@@ -83,9 +48,9 @@ async function request<T>(origin: string, path: string, body?: object): Promise<
     response = await fetch(new URL(path, origin), {
       ...(body === undefined ? {} : {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       }),
+      headers: { ...requestHeaders(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       redirect: 'error',
       signal: AbortSignal.timeout(12000),
     });
@@ -129,18 +94,26 @@ export class OrdersService implements OnApplicationBootstrap, OnApplicationShutd
     clearInterval(this.timer);
   }
 
-  async place(key: string, requested: RequestedItem[]) {
+  async checkReadiness() {
+    try {
+      await this.database.query('SELECT 1 FROM orders.outbox LIMIT 1');
+    } catch {
+      throw new ServiceUnavailableException('Order database or schema unavailable');
+    }
+  }
+
+  async place(key: string, requested: RequestedItem[], customer = demoCustomer) {
     const requestHash = createHash('sha256').update(JSON.stringify(requested)).digest('hex');
-    let order = await this.findByKey(key);
+    let order = await this.findByKey(key, customer);
     if (!order) {
       const quote = await this.quote(requested);
       const { rows: [created] } = await this.database.query<Order>(`
-        INSERT INTO orders.orders (id, customer_id, idempotency_key, request_hash, items, amount_minor, currency)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        INSERT INTO orders.orders (id, customer_id, idempotency_key, request_hash, items, amount_minor, currency, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + $8 * interval '1 second')
         ON CONFLICT (customer_id, idempotency_key) DO NOTHING
         RETURNING ${columns}
-      `, [randomUUID(), demoCustomer, key, requestHash, JSON.stringify(quote.items), quote.amount, quote.currency]);
-      order = created ?? await this.findByKey(key);
+      `, [randomUUID(), customer, key, requestHash, JSON.stringify(quote.items), quote.amount, quote.currency, this.paymentWindow]);
+      order = created ?? await this.findByKey(key, customer);
     }
     if (!order) throw new ServiceUnavailableException('Order could not be loaded. Retry the same request.');
     if (order.requestHash !== requestHash) {
@@ -153,19 +126,24 @@ export class OrdersService implements OnApplicationBootstrap, OnApplicationShutd
     return view(order);
   }
 
-  async list() {
+  async list(customer: string | null = demoCustomer) {
     const { rows } = await this.database.query<Order>(`
-      SELECT ${columns} FROM orders.orders WHERE customer_id = $1 ORDER BY created_at DESC, id LIMIT 50
-    `, [demoCustomer]);
+      SELECT ${columns} FROM orders.orders WHERE ($1::text IS NULL OR customer_id = $1) ORDER BY created_at DESC, id LIMIT 50
+    `, [customer]);
     return { items: rows.map(view) };
   }
 
-  async get(id: string) {
-    return view(await this.find(id));
+  async get(id: string, customer: string | null = demoCustomer) {
+    return view(await this.find(id, customer));
   }
 
-  async pay(id: string, outcome: Outcome) {
-    let order = await this.claimDecision(id, outcome);
+  async getForAdmin(id: string) {
+    const order = await this.find(id);
+    return { ...view(order), customerId: order.customerId };
+  }
+
+  async pay(id: string, outcome: Outcome, customer: string | null = demoCustomer) {
+    let order = await this.claimDecision(id, outcome, customer);
     if (order.paymentDecision === 'EXPIRE') {
       order = await this.complete(order);
       throw new ConflictException({ message: 'Payment window expired', orderId: order.id, status: order.status });
@@ -173,6 +151,19 @@ export class OrdersService implements OnApplicationBootstrap, OnApplicationShutd
     if (!order.paymentDecision) throw new ConflictException('Order is not ready for payment');
     if (order.paymentDecision !== outcome) throw new ConflictException('Order already has a different payment outcome');
     return view(await this.complete(order));
+  }
+
+  async receivePaymentOutcome(input: unknown) {
+    const event = parsePaymentOutcomeEvent(input);
+    try {
+      await this.pay(event.orderId, event.outcome, null);
+    } catch (error) {
+      // An expired or already decided order has no more action for this event.
+      if ((error as { getStatus?: () => number }).getStatus?.() !== 409) throw error;
+      const current = await this.get(event.orderId, null);
+      if (current.status === 'RESERVING') throw error;
+    }
+    return { handled: true };
   }
 
   private async quote(requested: RequestedItem[]) {
@@ -201,17 +192,17 @@ export class OrdersService implements OnApplicationBootstrap, OnApplicationShutd
     return { items, amount: total.toString(), currency };
   }
 
-  private async findByKey(key: string) {
+  private async findByKey(key: string, customer: string) {
     const { rows: [order] } = await this.database.query<Order>(`
       SELECT ${columns} FROM orders.orders WHERE customer_id = $1 AND idempotency_key = $2
-    `, [demoCustomer, key]);
+    `, [customer, key]);
     return order as Order | undefined;
   }
 
-  private async find(id: string) {
+  private async find(id: string, customer: string | null = null) {
     const { rows: [order] } = await this.database.query<Order>(`
-      SELECT ${columns} FROM orders.orders WHERE id = $1 AND customer_id = $2
-    `, [id, demoCustomer]);
+      SELECT ${columns} FROM orders.orders WHERE id = $1 AND ($2::text IS NULL OR customer_id = $2)
+    `, [id, customer]);
     if (!order) throw new NotFoundException('Order not found');
     return order;
   }
@@ -234,25 +225,26 @@ export class OrdersService implements OnApplicationBootstrap, OnApplicationShutd
 
     const { rows: [reserved] } = await this.database.query<Order>(`
       UPDATE orders.orders SET status = 'PENDING_PAYMENT', reservation_id = $2,
-        expires_at = clock_timestamp() + $3 * interval '1 second',
+        expires_at = COALESCE(expires_at, created_at + $3 * interval '1 second'),
         next_attempt_at = now(), updated_at = now()
       WHERE id = $1 AND status = 'RESERVING' RETURNING ${columns}
     `, [order.id, reservation.id, this.paymentWindow]);
-    return reserved ?? this.find(order.id);
+    if (!reserved) return this.find(order.id);
+    return this.complete(await this.claimDecision(reserved.id, null));
   }
 
-  private async claimDecision(id: string, outcome: Outcome | null) {
+  private async claimDecision(id: string, outcome: Outcome | null, customer: string | null = null) {
     // Record one decision before contacting payment or inventory so all retries agree.
     const { rows: [claimed] } = await this.database.query<Order>(`
       UPDATE orders.orders SET status = 'PROCESSING_PAYMENT',
         payment_decision = CASE
           WHEN $2::text IS NULL OR expires_at <= clock_timestamp() THEN 'EXPIRE' ELSE $2 END,
         updated_at = now(), next_attempt_at = now()
-      WHERE id = $1 AND customer_id = $3 AND status = 'PENDING_PAYMENT'
+      WHERE id = $1 AND ($3::text IS NULL OR customer_id = $3) AND status = 'PENDING_PAYMENT'
         AND ($2::text IS NOT NULL OR expires_at <= clock_timestamp())
       RETURNING ${columns}
-    `, [id, outcome, demoCustomer]);
-    return claimed ?? this.find(id);
+    `, [id, outcome, customer]);
+    return claimed ?? this.find(id, customer);
   }
 
   private async complete(order: Order) {
@@ -271,8 +263,17 @@ export class OrdersService implements OnApplicationBootstrap, OnApplicationShutd
     await request(this.inventory, `/reservations/${order.reservationId}/${transition}`, {});
     const status = decision === 'SUCCESS' ? 'CONFIRMED' : decision === 'FAILURE' ? 'PAYMENT_FAILED' : 'EXPIRED';
     const { rows: [completed] } = await this.database.query<Order>(`
-      UPDATE orders.orders SET status = $2, payment_id = $3, updated_at = now()
-      WHERE id = $1 AND status = 'PROCESSING_PAYMENT' RETURNING ${columns}
+      WITH transitioned AS (
+        UPDATE orders.orders SET status = $2, payment_id = $3, updated_at = now()
+        WHERE id = $1 AND status = 'PROCESSING_PAYMENT' RETURNING *
+      ), queued AS (
+        INSERT INTO orders.outbox (id, payload)
+        SELECT id, jsonb_build_object('type', 'order.status', 'eventId', id, 'orderId', id,
+          'customerId', customer_id, 'status', status)
+        FROM transitioned WHERE customer_id <> 'demo'
+        RETURNING id
+      )
+      SELECT ${columns} FROM transitioned
     `, [order.id, status, paymentId]);
     return completed ?? this.find(order.id);
   }

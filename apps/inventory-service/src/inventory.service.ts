@@ -1,19 +1,7 @@
-import { ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-
-export interface Item {
-  productId: string;
-  quantity: number;
-}
-
-type FinalStatus = 'COMMITTED' | 'RELEASED';
-
-interface Reservation {
-  id: string;
-  orderId: string;
-  status: 'RESERVED' | 'REJECTED' | FinalStatus;
-}
+import type { FinalStatus, Item, Reservation, Stock } from './interfaces/inventory.interface';
 
 const reservationColumns = 'id, order_id AS "orderId", status';
 
@@ -21,17 +9,35 @@ const reservationColumns = 'id, order_id AS "orderId", status';
 export class InventoryService {
   constructor(@Inject(Pool) private readonly database: Pool) {}
 
+  async checkReadiness() {
+    let applied: number | null;
+    try {
+      const result = await this.database.query("SELECT 1 FROM inventory.migrations WHERE name = '002_checkout_rejections.sql'");
+      applied = result.rowCount;
+    } catch {
+      throw new ServiceUnavailableException('Inventory database or schema unavailable');
+    }
+    if (applied !== 1) throw new ServiceUnavailableException('Inventory checkout migration is pending');
+  }
+
   async getStock(productId: string) {
-    const { rows: [stock] } = await this.database.query<{
-      productId: string;
-      availableQuantity: number;
-      reservedQuantity: number;
-    }>(`
+    const { rows: [stock] } = await this.database.query<Stock>(`
       SELECT product_id AS "productId", available_quantity AS "availableQuantity",
              reserved_quantity AS "reservedQuantity"
       FROM inventory.stock WHERE product_id = $1
     `, [productId]);
     if (!stock) throw new NotFoundException('Stock record not found');
+    return stock;
+  }
+
+  async setAvailable(productId: string, available: number) {
+    const { rows: [stock] } = await this.database.query<Stock>(`
+      INSERT INTO inventory.stock (product_id, available_quantity) VALUES ($1, $2)
+      ON CONFLICT (product_id) DO UPDATE SET available_quantity = EXCLUDED.available_quantity
+      WHERE EXCLUDED.available_quantity::bigint + inventory.stock.reserved_quantity <= 2147483647
+      RETURNING product_id AS "productId", available_quantity AS "availableQuantity", reserved_quantity AS "reservedQuantity"
+    `, [productId, available]);
+    if (!stock) throw new ConflictException('Available and reserved stock exceed the supported total');
     return stock;
   }
 

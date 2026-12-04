@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: ecom
+    static_configs:
+      - targets:
+          - api-gateway:3001
+          - catalog-service:3002
+          - inventory-service:3003
+          - order-service:3004
+          - payment-service:3005
+          - identity-service:3006
+          - notification-service:3007

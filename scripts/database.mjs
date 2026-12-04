@@ -9,13 +9,15 @@ const schemas = new Map([
   ['inventory-service', 'inventory'],
   ['order-service', 'orders'],
   ['payment-service', 'payments'],
+  ['identity-service', 'identity'],
+  ['notification-service', 'notifications'],
 ]);
 const schema = schemas.get(service);
 const action = process.argv[2];
 const databasePrefix = service.replace(/-service$/, '').toUpperCase();
 
 async function run() {
-  if (!schema || !['migrate', 'seed'].includes(action)) {
+  if (!schema || !['migrate', 'seed', 'promote'].includes(action) || (action === 'promote' && schema !== 'identity')) {
     throw new Error('Run a database script from the owning service package');
   }
 
@@ -36,8 +38,13 @@ async function run() {
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`ecom:${schema}:database`]);
       if (action === 'migrate') {
         await migrate(client);
-      } else {
+      } else if (action === 'seed') {
         await client.query(await readFile(resolve(directory, 'db/seed.sql'), 'utf8'));
+      } else {
+        const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+        if (!email) throw new Error('Set ADMIN_EMAIL to an existing account');
+        const { rowCount } = await client.query("UPDATE identity.users SET role = 'admin' WHERE email = $1", [email]);
+        if (!rowCount) throw new Error('Register the admin account before promoting it');
       }
       await client.query('COMMIT');
     } catch (error) {

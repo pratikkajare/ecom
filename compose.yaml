@@ -1,0 +1,98 @@
+name: ecom
+x-environment: &environment
+  HOST: 0.0.0.0
+  GATEWAY_URL: http://api-gateway:3001
+  CATALOG_SERVICE_URL: http://catalog-service:3002
+  INVENTORY_SERVICE_URL: http://inventory-service:3003
+  ORDER_SERVICE_URL: http://order-service:3004
+  PAYMENT_SERVICE_URL: http://payment-service:3005
+  IDENTITY_SERVICE_URL: http://identity-service:3006
+  NOTIFICATION_SERVICE_URL: http://notification-service:3007
+x-database: &database
+  <<: *environment
+  DATABASE_URL: ${DATABASE_URL:-}
+x-app: &app
+  environment: *environment
+  init: true
+services:
+  web:
+    <<: *app
+    build: {context: ., args: {APP: web}}
+    environment:
+      <<: *environment
+      SECURE_COOKIES: ${SECURE_COOKIES:-0}
+    ports: ["127.0.0.1:3000:3000"]
+  api-gateway:
+    <<: *app
+    build: {context: ., args: {APP: api-gateway}}
+    environment:
+      <<: *environment
+      DEMO_CHECKOUT: ${DEMO_CHECKOUT:-0}
+    ports: ["127.0.0.1:3001:3001"]
+  catalog-service:
+    <<: *app
+    build: {context: ., args: {APP: catalog-service}}
+    environment:
+      <<: *database
+      CATALOG_DATABASE_URL: ${CATALOG_DATABASE_URL:-}
+  inventory-service:
+    <<: *app
+    build: {context: ., args: {APP: inventory-service}}
+    environment:
+      <<: *database
+      INVENTORY_DATABASE_URL: ${INVENTORY_DATABASE_URL:-}
+  order-service:
+    <<: *app
+    build: {context: ., args: {APP: order-service}}
+    environment:
+      <<: *database
+      ORDER_DATABASE_URL: ${ORDER_DATABASE_URL:-}
+      ORDER_PAYMENT_WINDOW_SECONDS: ${ORDER_PAYMENT_WINDOW_SECONDS:-900}
+  payment-service:
+    <<: *app
+    build: {context: ., args: {APP: payment-service}}
+    environment:
+      <<: *database
+      PAYMENT_DATABASE_URL: ${PAYMENT_DATABASE_URL:-}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
+  identity-service:
+    <<: *app
+    build: {context: ., args: {APP: identity-service}}
+    environment:
+      <<: *database
+      IDENTITY_DATABASE_URL: ${IDENTITY_DATABASE_URL:-}
+  notification-service:
+    <<: *app
+    build: {context: ., args: {APP: notification-service}}
+    environment:
+      <<: *database
+      NOTIFICATION_DATABASE_URL: ${NOTIFICATION_DATABASE_URL:-}
+  migrate:
+    <<: *app
+    profiles: ["tools"]
+    build: {context: ., args: {APP: order-service}}
+    command: ["pnpm", "migrate"]
+    environment:
+      <<: *database
+      CATALOG_DATABASE_URL: ${CATALOG_DATABASE_URL:-}
+      INVENTORY_DATABASE_URL: ${INVENTORY_DATABASE_URL:-}
+      ORDER_DATABASE_URL: ${ORDER_DATABASE_URL:-}
+      PAYMENT_DATABASE_URL: ${PAYMENT_DATABASE_URL:-}
+      IDENTITY_DATABASE_URL: ${IDENTITY_DATABASE_URL:-}
+      NOTIFICATION_DATABASE_URL: ${NOTIFICATION_DATABASE_URL:-}
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.5.0
+    volumes: ["./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./infra/monitoring/datasource.yml:/etc/grafana/provisioning/datasources/ecom.yml:ro
+      - ./infra/monitoring/dashboards.yml:/etc/grafana/provisioning/dashboards/ecom.yml:ro
+      - ./infra/monitoring/dashboard.json:/var/lib/grafana/dashboards/ecom.json:ro
+    ports: ["127.0.0.1:3030:3000"]

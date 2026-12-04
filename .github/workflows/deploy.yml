@@ -1,0 +1,48 @@
+name: Publish and deploy to ECS
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: ecom-ecs
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: aws
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      STACK_NAME: ${{ vars.STACK_NAME }}
+      IMAGE_TAG: ${{ github.sha }}
+      DATABASE_SECRET_ARN: ${{ vars.DATABASE_SECRET_ARN }}
+      WEBHOOK_SECRET_ARN: ${{ vars.WEBHOOK_SECRET_ARN }}
+      CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN }}
+      PUBLIC_DOMAIN: ${{ vars.PUBLIC_DOMAIN }}
+      HOSTED_ZONE_ID: ${{ vars.HOSTED_ZONE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: registry
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish release images
+        env:
+          IMAGE_REGISTRY: ${{ steps.registry.outputs.registry }}
+        run: |
+          set -euo pipefail
+          for app in web api-gateway catalog-service inventory-service order-service payment-service identity-service notification-service; do
+            repository="ecom/$app"
+            if ! aws ecr describe-repositories --repository-names "$repository" > /dev/null 2>&1; then
+              aws ecr create-repository --repository-name "$repository" --image-scanning-configuration scanOnPush=true
+            fi
+            docker buildx build --platform linux/amd64 --build-arg "APP=$app" --tag "$IMAGE_REGISTRY/$repository:$IMAGE_TAG" \
+              --cache-from "type=gha,scope=$app" --cache-to "type=gha,mode=max,scope=$app" --push .
+          done
+      - name: Run migrations and deploy
+        env:
+          IMAGE_REGISTRY: ${{ steps.registry.outputs.registry }}
+        run: bash infra/aws/deploy.sh

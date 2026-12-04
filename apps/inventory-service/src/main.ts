@@ -1,5 +1,6 @@
 import 'reflect-metadata';
-import { Controller, Get, Module, ServiceUnavailableException } from '@nestjs/common';
+import { installHttp } from '@ecom/runtime';
+import { Controller, Get, Inject, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Pool } from 'pg';
@@ -13,17 +14,20 @@ const parsedUrl = URL.parse(databaseUrl);
 if (!parsedUrl || !['postgres:', 'postgresql:'].includes(parsedUrl.protocol)) {
   throw new Error('The configured database URL must be a valid PostgreSQL URL');
 }
-const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 5000 });
+const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 5000, statement_timeout: 10000 });
+pool.on('error', () => console.error(JSON.stringify({ service: 'inventory-service', event: 'database_idle_connection_lost' })));
 
 @Controller('health')
 class HealthController {
+  constructor(@Inject(InventoryService) private readonly inventory: InventoryService) {}
+
   @Get()
   health() { return { status: 'ok', service }; }
 
   @Get('ready')
   async ready() {
-    try { await pool.query('SELECT 1 FROM inventory.stock LIMIT 1'); return { status: 'ok', service }; }
-    catch { throw new ServiceUnavailableException('Inventory database or schema unavailable'); }
+    await this.inventory.checkReadiness();
+    return this.health();
   }
 }
 @Module({
@@ -33,6 +37,7 @@ class HealthController {
 class AppModule {}
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { logger: ['log', 'error', 'warn'] });
+  installHttp(app, 'inventory-service');
   app.enableShutdownHooks();
   const config = new DocumentBuilder().setTitle(service).setVersion('1.0').build();
   SwaggerModule.setup('docs', app, SwaggerModule.createDocument(app, config));

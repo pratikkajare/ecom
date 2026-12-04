@@ -1,0 +1,7 @@
+{
+  "name": "@ecom/runtime",
+  "private": true,
+  "version": "0.1.0",
+  "main": "index.cjs",
+  "types": "index.d.cts"
+}

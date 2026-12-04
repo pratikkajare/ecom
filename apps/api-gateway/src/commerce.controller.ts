@@ -1,119 +1,123 @@
-import {
-  BadGatewayException, BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpException,
-  Param, ParseUUIDPipe, Post, Query,
-} from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, Inject, Param, ParseUUIDPipe, Post, Put, Query, Req } from '@nestjs/common';
 import { ApiBody, ApiHeader, ApiTags } from '@nestjs/swagger';
-
-const catalog = process.env.CATALOG_SERVICE_URL || 'http://127.0.0.1:3002';
-const inventory = process.env.INVENTORY_SERVICE_URL || 'http://127.0.0.1:3003';
-const orders = process.env.ORDER_SERVICE_URL || 'http://127.0.0.1:3004';
-
-async function forward(origin: string, path: string, query?: URLSearchParams, options?: RequestInit) {
-  let response: Response;
-  let body: unknown;
-  try {
-    const url = new URL(path, origin);
-    if (query) url.search = query.toString();
-    response = await fetch(url, {
-      ...options,
-      signal: AbortSignal.timeout(options?.method === 'POST' ? 35000 : 6000),
-      redirect: 'error',
-    });
-    body = await response.json();
-  } catch {
-    throw new BadGatewayException('Commerce service unavailable');
-  }
-  if (response.status >= 500 && response.status !== 503) throw new BadGatewayException('Commerce service unavailable');
-  if (!response.ok) {
-    const message = typeof body === 'object' && body !== null ? body : 'Commerce request failed';
-    throw new HttpException(message, response.status);
-  }
-  return body;
-}
+import type { RawBodyRequest } from '@nestjs/common';
+import type { IncomingMessage } from 'node:http';
+import { CommerceService } from './commerce.service';
+import { mockPaymentBody, placeOrderBody } from './dto/checkout.dto';
 
 @ApiTags('Commerce')
 @Controller('api/v1')
 export class CommerceController {
+  constructor(@Inject(CommerceService) private readonly commerce: CommerceService) {}
+
   @Get('products')
   listProducts(@Query() query: Record<string, unknown>) {
-    const filters = new URLSearchParams();
-    for (const key of ['q', 'categoryId', 'limit', 'offset']) {
-      const value = query[key];
-      if (value === undefined) continue;
-      if (typeof value !== 'string') throw new BadRequestException(`${key} must be a single value`);
-      filters.set(key, value);
-    }
-    return forward(catalog, '/api/v1/products', filters);
+    return this.commerce.listProducts(query);
   }
 
   @Get('products/:id')
   getProduct(@Param('id', ParseUUIDPipe) id: string) {
-    return forward(catalog, `/api/v1/products/${id}`);
+    return this.commerce.getProduct(id);
   }
 
   @Get('categories')
   listCategories() {
-    return forward(catalog, '/api/v1/categories');
+    return this.commerce.listCategories();
   }
 
   @Get('inventory/:productId')
   getStock(@Param('productId', ParseUUIDPipe) productId: string) {
-    return forward(inventory, `/api/v1/inventory/${productId}`);
+    return this.commerce.getStock(productId);
   }
 
   @Post('orders')
   @ApiHeader({ name: 'Idempotency-Key', required: true })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['items'],
-      properties: {
-        items: {
-          type: 'array',
-          items: {
-            type: 'object',
-            required: ['productId', 'quantity'],
-            properties: {
-              productId: { type: 'string', format: 'uuid' },
-              quantity: { type: 'integer', minimum: 1 },
-            },
-          },
-        },
-      },
-    },
-  })
-  placeOrder(@Headers('idempotency-key') key: string | undefined, @Body() body: unknown) {
-    return forward(orders, '/api/v1/orders', undefined, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(key === undefined ? {} : { 'Idempotency-Key': key }) },
-      body: JSON.stringify(body),
-    });
+  @ApiBody(placeOrderBody)
+  async placeOrder(@Headers('idempotency-key') key: string | undefined, @Body() body: unknown, @Headers('authorization') auth?: string) {
+    return this.commerce.placeOrder(key, body, auth);
   }
 
   @Get('orders')
-  listOrders() {
-    return forward(orders, '/api/v1/orders');
+  async listOrders(@Headers('authorization') auth?: string) {
+    return this.commerce.listOrders(auth);
   }
 
   @Get('orders/:id')
-  getOrder(@Param('id', ParseUUIDPipe) id: string) {
-    return forward(orders, `/api/v1/orders/${id}`);
+  async getOrder(@Param('id', ParseUUIDPipe) id: string, @Headers('authorization') auth?: string) {
+    return this.commerce.getOrder(id, auth);
   }
 
   @Post('orders/:id/payment')
   @HttpCode(200)
-  @ApiBody({
-    schema: {
-      type: 'object', required: ['outcome'], properties: {
-        outcome: { type: 'string', enum: ['SUCCESS', 'FAILURE'] },
-      },
-    },
-  })
-  mockPayment(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown) {
-    return forward(orders, `/api/v1/orders/${id}/payment`, undefined, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+  @ApiBody(mockPaymentBody)
+  async mockPayment(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown, @Headers('authorization') auth?: string) {
+    return this.commerce.mockPayment(id, body, auth);
+  }
+
+  @Post('auth/register')
+  register(@Body() body: unknown) {
+    return this.commerce.register(body);
+  }
+
+  @Post('auth/login')
+  @HttpCode(200)
+  login(@Body() body: unknown) {
+    return this.commerce.login(body);
+  }
+
+  @Get('auth/session')
+  session(@Headers('authorization') auth?: string) {
+    return this.commerce.session(auth);
+  }
+
+  @Post('auth/logout')
+  logout(@Headers('authorization') auth?: string) {
+    return this.commerce.logout(auth);
+  }
+
+  @Get('notifications')
+  async inbox(@Headers('authorization') auth?: string) {
+    return this.commerce.inbox(auth);
+  }
+
+  @Post('webhooks/mock-payment')
+  @HttpCode(202)
+  paymentWebhook(@Req() req: RawBodyRequest<IncomingMessage>, @Headers('x-payment-signature') signature?: string) {
+    return this.commerce.paymentWebhook(req.rawBody, signature);
+  }
+
+  @Get('admin/products')
+  async adminProducts(@Headers('authorization') auth?: string) {
+    return this.commerce.adminProducts(auth);
+  }
+
+  @Post('admin/products')
+  async addProduct(@Body() body: unknown, @Headers('authorization') auth?: string) {
+    return this.commerce.addProduct(body, auth);
+  }
+
+  @Put('admin/products/:id')
+  async updateProduct(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown, @Headers('authorization') auth?: string) {
+    return this.commerce.updateProduct(id, body, auth);
+  }
+
+  @Put('admin/inventory/:id')
+  async setStock(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown, @Headers('authorization') auth?: string) {
+    return this.commerce.setStock(id, body, auth);
+  }
+
+  @Get('admin/orders')
+  async adminOrders(@Headers('authorization') auth?: string) {
+    return this.commerce.adminOrders(auth);
+  }
+
+  @Get('admin/orders/:id/refunds')
+  async refunds(@Param('id', ParseUUIDPipe) id: string, @Headers('authorization') auth?: string) {
+    return this.commerce.refunds(id, auth);
+  }
+
+  @Post('admin/orders/:id/refunds')
+  async refund(@Param('id', ParseUUIDPipe) id: string, @Headers('idempotency-key') key: string | undefined, @Body() body: unknown, @Headers('authorization') auth?: string) {
+    return this.commerce.refund(id, key, body, auth);
   }
 }

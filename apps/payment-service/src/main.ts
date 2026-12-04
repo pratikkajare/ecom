@@ -1,9 +1,14 @@
 import 'reflect-metadata';
-import { Controller, Get, Module, ServiceUnavailableException } from '@nestjs/common';
+import { installHttp } from '@ecom/runtime';
+import { Controller, Get, Inject, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Pool } from 'pg';
 import { AttemptsController } from './attempts.controller';
+import { AttemptsService } from './attempts.service';
+import { PaymentEventsController } from './payment-events.controller';
+import { PaymentEventsService } from './payment-events.service';
+import { PaymentEventsWorker } from './payment-events.worker';
 
 const service = 'payment-service';
 const databaseUrl = process.env.PAYMENT_DATABASE_URL || process.env.DATABASE_URL;
@@ -12,26 +17,30 @@ const parsedUrl = URL.parse(databaseUrl);
 if (!parsedUrl || !['postgres:', 'postgresql:'].includes(parsedUrl.protocol)) {
   throw new Error('The configured database URL must be a valid PostgreSQL URL');
 }
-const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 5000 });
+const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 5000, statement_timeout: 10000 });
+pool.on('error', () => console.error(JSON.stringify({ service: 'payment-service', event: 'database_idle_connection_lost' })));
 
 @Controller('health')
 class HealthController {
+  constructor(@Inject(PaymentEventsService) private readonly payments: PaymentEventsService) {}
+
   @Get()
   health() { return { status: 'ok', service }; }
 
   @Get('ready')
   async ready() {
-    try { await pool.query('SELECT 1 FROM payments.attempts LIMIT 1'); return { status: 'ok', service }; }
-    catch { throw new ServiceUnavailableException('Payment database or schema unavailable'); }
+    await this.payments.checkReadiness();
+    return this.health();
   }
 }
 @Module({
-  controllers: [HealthController, AttemptsController],
-  providers: [{ provide: Pool, useValue: pool }],
+  controllers: [HealthController, AttemptsController, PaymentEventsController],
+  providers: [AttemptsService, PaymentEventsService, PaymentEventsWorker, { provide: Pool, useValue: pool }],
 })
 class AppModule {}
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { logger: ['log', 'error', 'warn'] });
+  const app = await NestFactory.create(AppModule, { logger: ['log', 'error', 'warn'], rawBody: true });
+  installHttp(app, 'payment-service');
   app.enableShutdownHooks();
   const config = new DocumentBuilder().setTitle(service).setVersion('1.0').build();
   SwaggerModule.setup('docs', app, SwaggerModule.createDocument(app, config));

@@ -1,0 +1,10 @@
+.git
+**/node_modules
+**/.next
+**/.next-dev
+**/dist
+**/*.tsbuildinfo
+.pnpm-store
+.env
+.env.*
+coverage
